@@ -89,6 +89,18 @@
   - [x] 17.3 在 `set_autostart` 与 `is_autostart_enabled` 中通过 `is_packaged()` 实现自动分流与状态同步
   - [x] 17.4 编写针对不同环境分流与自启状态处理的单元测试
   - [x] 17.5 运行 `cargo check` 与 `cargo test` 进行全量编译和回归验证
+- [x] 18. 修复悬浮条路径实时更新与多标签页读取不全
+  - [x] 18.1 在 `src/managers/explorer.rs` 中新增 Shell PIDL 兜底解析、`file://` UNC 解析与 `DWM_CLOAKED_SHELL` 跨虚拟桌面兼容
+  - [x] 18.2 在 `src/ui/floating_bar.rs` 中实现 `update_candidates` 无闪烁增量刷新（保持 8 条上限）
+  - [x] 18.3 在 `src/main.rs` 中打通悬浮条可见期自动刷新与只读缓存消费，补充单元测试并通过质量门禁
+- [x] 19. 安全性、稳定性、可靠性与资源占用全面优化
+  - [x] 19.1 [P0-安全] 更新下载链接域名/协议白名单校验，并将 WinHTTP TLS 吊销降级限定为 `ERROR_WINHTTP_SECURE_FAILURE (12175)`（`src/win32/updater.rs`）
+  - [x] 19.2 [P0-稳定性] 低级鼠标钩子 `WH_MOUSE_LL` 去全局锁（改用 `thread_local`）并将 `WindowFromPoint`/窗口类校验移出钩子回调线程（`src/tab/mouse.rs`）
+  - [x] 19.3 [P0-稳定性] 排查并消除生产代码关键渲染与运行路径中的 `unwrap()` 崩溃隐患（`src/monitor/window/render.rs`、`src/ui/settings.rs` 等）
+  - [x] 19.4 [P1-可靠性与能耗] `MetricsWorker` 改用 `Condvar::wait_timeout` 消除 100ms 碎片唤醒、`spawn` 失败复位 `is_running`、补全休眠唤醒（`WM_POWERBROADCAST`）基准重置与周期网卡重检（`src/monitor/worker.rs`、`src/monitor/window/bar_window.rs`、`src/monitor/mod.rs`）
+  - [x] 19.5 [P1-资源占用] 悬浮条刷新复用常驻 `WindPath-ManagerScan` worker 通知机制，消除 700ms 短命线程创建销毁开销（`src/managers/scanner.rs`、`src/main.rs`）
+  - [x] 19.6 [P2-资源占用与体验] 悬浮条与任务栏监控条缓存 `HFONT`/离屏 DIB 资源，并在监控条监听 `WM_SETTINGCHANGE` 实时适配系统深浅色主题切换（`src/ui/floating_bar.rs`、`src/monitor/window/render.rs`、`src/monitor/window/bar_window.rs`）
+  - [x] 19.7 [P2-门禁] 补充对应单元测试，运行全量 `cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --all -- --check` 直至全部零错误通过
 
 
 

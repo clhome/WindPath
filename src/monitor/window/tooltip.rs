@@ -610,13 +610,20 @@ impl TooltipInner {
         let dib_bitmap =
             CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
 
-        if dib_bitmap.is_err() || bits_ptr.is_null() {
-            let _ = DeleteDC(mem_dc);
-            let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
-            return;
-        }
-
-        let hbitmap = dib_bitmap.unwrap();
+        let hbitmap = match dib_bitmap {
+            Ok(bmp) if !bits_ptr.is_null() => bmp,
+            Ok(bmp) => {
+                let _ = DeleteObject(HGDIOBJ(bmp.0 as _));
+                let _ = DeleteDC(mem_dc);
+                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
+                return;
+            }
+            Err(_) => {
+                let _ = DeleteDC(mem_dc);
+                let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
+                return;
+            }
+        };
         let old_bmp = SelectObject(mem_dc, HGDIOBJ(hbitmap.0 as _));
 
         // 1. 填充完全不透明的纯净深黑背景（0% 底层透光，隔绝底层代码与壁纸干扰）

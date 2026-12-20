@@ -41,6 +41,9 @@ struct ScanRequest {
     enable_explorer: bool,
     enable_dopus: bool,
     generation: u64,
+    /// 可选的扫描完成异步通知 `(host_hwnd_raw, msg_id, wparam_raw)`：
+    /// 由常驻 worker 完成后直接 `PostMessageW`，消除高频短命刷新线程。
+    notify: Option<(usize, u32, usize)>,
 }
 
 struct Scanner {
@@ -285,6 +288,19 @@ fn worker_loop(scanner: &'static Scanner) -> ! {
         scanner.in_flight.store(false, Ordering::SeqCst);
         SCAN_STATS.record_worker_scan(elapsed);
         scanner.signal.notify_all();
+
+        if let Some((host_raw, msg_id, wparam_raw)) = request.notify
+            && host_raw != 0
+        {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(windows::Win32::Foundation::HWND(host_raw as *mut _)),
+                    msg_id,
+                    windows::Win32::Foundation::WPARAM(wparam_raw),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
     }
 }
 
@@ -312,6 +328,34 @@ pub fn cached_candidates(enable_explorer: bool, enable_dopus: bool) -> Vec<Folde
         .unwrap_or_default()
 }
 
+/// 提交一次非阻塞异步扫描请求，由常驻 `WindPath-ManagerScan` worker 完成后
+/// 直接向宿主窗口投递 `PostMessageW(host, msg_id, wparam, 0)`，零额外线程创建。
+pub fn request_async_scan_notify(
+    enable_explorer: bool,
+    enable_dopus: bool,
+    host_hwnd_raw: usize,
+    msg_id: u32,
+    wparam_raw: usize,
+) {
+    if !(enable_explorer || enable_dopus) || host_hwnd_raw == 0 {
+        return;
+    }
+
+    let scanner = scanner();
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let request = ScanRequest {
+        enable_explorer,
+        enable_dopus,
+        generation,
+        notify: Some((host_hwnd_raw, msg_id, wparam_raw)),
+    };
+    {
+        let mut slot = lock(&scanner.request);
+        *slot = Some(request);
+    }
+    scanner.signal.notify_all();
+}
+
 /// 请求一次后台扫描，并在 `budget` 内等待**本轮**结果。
 ///
 /// 超预算则退回上一次成功结果（可能为空列表）——这正是“绝不阻塞调用线程”的保证。
@@ -330,6 +374,7 @@ pub fn scan_within(
         enable_explorer,
         enable_dopus,
         generation,
+        notify: None,
     };
     serve_request(scanner, request, budget, &SCAN_STATS)
 }
@@ -493,6 +538,7 @@ mod tests {
             enable_explorer: true,
             enable_dopus: true,
             generation,
+            notify: None,
         }
     }
 

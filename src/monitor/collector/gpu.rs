@@ -89,12 +89,10 @@ impl GpuCollector {
     pub fn sample(&mut self) -> GpuMetrics {
         if self.query.is_none() {
             self.init_pdh();
-            if self.query.is_none() {
-                return GpuMetrics::default();
-            }
         }
-
-        let q = self.query.unwrap();
+        let Some(q) = self.query else {
+            return GpuMetrics::default();
+        };
         let counter = match self.counter {
             Some(c) => c,
             None => return GpuMetrics::default(),

@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_BOLD, FW_NORMAL,
-    FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HGDIOBJ, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT, UpdateWindow, WHITE_BRUSH,
+    FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow, WHITE_BRUSH,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -64,6 +64,159 @@ unsafe fn set_bar_state(hwnd: HWND, state: Option<&mut FloatingBarState>) {
     let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize) };
 }
 
+/// 按 DPI 缩放缓存悬浮吸附条使用的 GDI 字体，避免每次 WM_PAINT 重复创建/销毁内核对象
+pub struct FloatingBarFonts {
+    scale_bits: u32,
+    header: HFONT,
+    item_title: HFONT,
+    path: HFONT,
+    tag: HFONT,
+    producer: HFONT,
+    producer_hover: HFONT,
+}
+
+impl FloatingBarFonts {
+    fn create(scale: f32) -> Self {
+        let font_title_size = (-14.0 * scale).round() as i32;
+        let font_item_title_size = (-14.0 * scale).round() as i32;
+        let font_path_size = (-12.0 * scale).round() as i32;
+        let font_tag_size = (-11.0 * scale).round() as i32;
+        let font_producer_size = (-12.0 * scale).round() as i32;
+        unsafe {
+            let header = CreateFontW(
+                font_title_size,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
+                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            let item_title = CreateFontW(
+                font_item_title_size,
+                0,
+                0,
+                0,
+                FW_BOLD.0 as i32,
+                0,
+                0,
+                0,
+                windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
+                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            let path = CreateFontW(
+                font_path_size,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
+                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
+                0,
+                w!("Segoe UI"),
+            );
+            let tag = CreateFontW(
+                font_tag_size,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
+                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            let producer = CreateFontW(
+                font_producer_size,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
+                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            let producer_hover = CreateFontW(
+                font_producer_size,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
+                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            Self {
+                scale_bits: scale.to_bits(),
+                header,
+                item_title,
+                path,
+                tag,
+                producer,
+                producer_hover,
+            }
+        }
+    }
+
+    fn ensure_scale(&mut self, scale: f32) {
+        if self.scale_bits != scale.to_bits() {
+            *self = Self::create(scale);
+        }
+    }
+}
+
+impl Drop for FloatingBarFonts {
+    fn drop(&mut self) {
+        unsafe {
+            for f in [
+                self.header,
+                self.item_title,
+                self.path,
+                self.tag,
+                self.producer,
+                self.producer_hover,
+            ] {
+                if !f.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(f.0 as _));
+                }
+            }
+        }
+    }
+}
+
 pub struct FloatingBarState {
     pub hwnd: HWND,
     pub target_dialog_hwnd: HWND,
@@ -73,6 +226,7 @@ pub struct FloatingBarState {
     pub selected_index: usize,
     pub hovered_index: Option<usize>,
     pub dpi_scale: f32,
+    pub fonts: FloatingBarFonts,
     pub bar_width: i32,
     pub header_height: i32,
     pub item_height: i32,
@@ -208,6 +362,7 @@ impl FloatingBar {
                 selected_index: 0,
                 hovered_index: None,
                 dpi_scale: 1.0,
+                fonts: FloatingBarFonts::create(1.0),
                 bar_width: 780,
                 header_height: 36,
                 item_height: 38,
@@ -279,6 +434,7 @@ impl FloatingBar {
         };
         let scale = (dpi as f32 / 96.0).max(1.0);
         self.state.dpi_scale = scale;
+        self.state.fonts.ensure_scale(scale);
 
         // 2. 根据目标屏幕真实 DPI 动态计算单行高密度几何尺寸（基准宽度 740px，行高 38px）
         self.state.bar_width = (740.0 * scale).round() as i32;
@@ -603,6 +759,7 @@ unsafe extern "system" fn floating_bar_wnd_proc(
                 unsafe {
                     let state = &mut *state_ptr;
                     state.dpi_scale = scale;
+                    state.fonts.ensure_scale(scale);
                     state.bar_width = (740.0 * scale).round() as i32;
                     state.header_height = (36.0 * scale).round() as i32;
                     state.item_height = (38.0 * scale).round() as i32;
@@ -645,97 +802,16 @@ unsafe fn render_floating_bar(hwnd: HWND, hdc: HDC) {
 
         SetBkMode(hdc, TRANSPARENT);
 
-        // 2. 根据 DPI 动态构建高精度字体（按比例缩放，目录名加粗，路径保持原字号）
-        let font_title_size = (-14.0 * scale).round() as i32;
-        let font_item_title_size = (-14.0 * scale).round() as i32;
-        let font_path_size = (-12.0 * scale).round() as i32;
-        let font_tag_size = (-11.0 * scale).round() as i32;
-
-        let font_header = CreateFontW(
-            font_title_size,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
-            windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        let font_item_title = CreateFontW(
-            font_item_title_size,
-            0,
-            0,
-            0,
-            FW_BOLD.0 as i32,
-            0,
-            0,
-            0,
-            windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
-            windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        let font_path = CreateFontW(
-            font_path_size,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
-            windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
-            0,
-            w!("Segoe UI"),
-        );
-        let font_tag = CreateFontW(
-            font_tag_size,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
-            windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-
-        let font_producer = CreateFontW(
-            (-12.0 * scale).round() as i32,
-            0,
-            0,
-            0,
-            if state.is_producer_hovered {
-                FW_SEMIBOLD.0 as i32
-            } else {
-                FW_NORMAL.0 as i32
-            },
-            0,
-            0,
-            0,
-            windows::Win32::Graphics::Gdi::FONT_CHARSET(1),
-            windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-            windows::Win32::Graphics::Gdi::FONT_QUALITY(5),
-            0,
-            w!("Microsoft YaHei UI"),
-        );
+        // 2. 复用按 DPI 缓存的高精度字体（避免每次鼠标悬停重绘反复创建/销毁 GDI 字体）
+        let font_header = state.fonts.header;
+        let font_item_title = state.fonts.item_title;
+        let font_path = state.fonts.path;
+        let font_tag = state.fonts.tag;
+        let font_producer = if state.is_producer_hovered {
+            state.fonts.producer_hover
+        } else {
+            state.fonts.producer
+        };
 
         // 3. 绘制顶栏标题与右侧出品方（多国语言适配与官网跳转支持）
         let pad = state.padding;
@@ -1011,12 +1087,6 @@ unsafe fn render_floating_bar(hwnd: HWND, hdc: HDC) {
 
             curr_y += state.item_height;
         }
-
-        let _ = DeleteObject(HGDIOBJ(font_header.0 as _));
-        let _ = DeleteObject(HGDIOBJ(font_producer.0 as _));
-        let _ = DeleteObject(HGDIOBJ(font_item_title.0 as _));
-        let _ = DeleteObject(HGDIOBJ(font_path.0 as _));
-        let _ = DeleteObject(HGDIOBJ(font_tag.0 as _));
     }
 }
 

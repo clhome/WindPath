@@ -114,12 +114,10 @@ impl DiskCollector {
     pub fn sample(&mut self) -> DiskMetrics {
         if self.query.is_none() {
             self.init_pdh();
-            if self.query.is_none() {
-                return DiskMetrics::default();
-            }
         }
-
-        let q = self.query.unwrap();
+        let Some(q) = self.query else {
+            return DiskMetrics::default();
+        };
         unsafe {
             if PdhCollectQueryData(q) != 0 {
                 self.fail_count += 1;

@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
-use std::sync::{Arc, Mutex};
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -25,7 +27,14 @@ use super::coordinator::TabCoordinator;
 use super::owner::CoordinatorSlot;
 
 static MOUSE_SLOT: CoordinatorSlot = CoordinatorSlot::new();
-static LAST_LBUTTON_CLICK: Mutex<Option<(Instant, POINT)>> = Mutex::new(None);
+/// 防止双击连点短时间内堆积多个并发 UIA 探测线程
+static DOUBLE_CLICK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// WH_MOUSE_LL 回调始终在安装钩子的单线程消息循环上执行，使用 thread_local + Cell
+    /// 彻底消除热路径上的全局 Mutex 锁竞争。
+    static LAST_LBUTTON_CLICK: Cell<Option<(Instant, POINT)>> = const { Cell::new(None) };
+}
 
 /// 卸载时等待在途回调退出的上限（超时则宁可泄漏也不 UAF）
 const UNLOAD_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -91,10 +100,8 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let pt = info.pt;
 
         let now = Instant::now();
-        let mut is_double_click = false;
-
-        if let Ok(mut last) = LAST_LBUTTON_CLICK.lock() {
-            if let Some((last_time, last_pt)) = *last {
+        let is_double_click = LAST_LBUTTON_CLICK.with(|slot| {
+            if let Some((last_time, last_pt)) = slot.get() {
                 let elapsed = now.duration_since(last_time);
                 let double_click_time = unsafe { GetDoubleClickTime() };
                 let max_dx = unsafe { GetSystemMetrics(SM_CXDOUBLECLK) };
@@ -107,43 +114,55 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     && dx <= max_dx
                     && dy <= max_dy
                 {
-                    is_double_click = true;
-                    *last = None; // 触发双击后复位，防止连击
-                } else {
-                    *last = Some((now, pt));
+                    slot.set(None); // 触发双击后复位，防止连击
+                    return true;
                 }
-            } else {
-                *last = Some((now, pt));
             }
-        }
+            slot.set(Some((now, pt)));
+            false
+        });
 
-        if is_double_click {
-            let target_wnd = unsafe { WindowFromPoint(pt) };
-            let root_wnd = unsafe { GetAncestor(target_wnd, GA_ROOT) };
+        // 严格遵守 WH_MOUSE_LL 微秒级返回约束：不在此回调里调用 WindowFromPoint /
+        // GetAncestor / 跨进程 GetClassNameW，统统移交异步工作线程处理。
+        if is_double_click && !DOUBLE_CLICK_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+            if let Some(coordinator) = MOUSE_SLOT.borrow() {
+                let coordinator_clone = coordinator.to_owned();
+                let spawn_res = thread::Builder::new()
+                    .name("WindPath-TabDoubleClick".to_string())
+                    .spawn(move || {
+                        struct ResetFlag;
+                        impl Drop for ResetFlag {
+                            fn drop(&mut self) {
+                                DOUBLE_CLICK_IN_FLIGHT.store(false, Ordering::SeqCst);
+                            }
+                        }
+                        let _reset = ResetFlag;
 
-            if TabCoordinator::is_explorer_window(root_wnd) {
-                // 受控借用后提升为独立强引用：工作线程的存活不依赖静态指针
-                if let Some(coordinator) = MOUSE_SLOT.borrow() {
-                    let coordinator_clone = coordinator.to_owned();
-                    let raw_root = root_wnd.0 as usize;
-                    thread::spawn(move || {
-                        let root_hwnd = HWND(raw_root as *mut _);
                         let cfg = coordinator_clone.get_config();
                         if !cfg.enabled || !cfg.double_click_to_duplicate {
                             return;
                         }
 
+                        let target_wnd = unsafe { WindowFromPoint(pt) };
+                        let root_wnd = unsafe { GetAncestor(target_wnd, GA_ROOT) };
+                        if !TabCoordinator::is_explorer_window(root_wnd) {
+                            return;
+                        }
+
                         // 校验坐标是否落在 TabItem 主体区域，并提取目标 Tab 标题和序号
-                        if let Some((tab_title, tab_index)) = find_tab_item_at_point(root_hwnd, pt)
-                        {
+                        if let Some((tab_title, tab_index)) = find_tab_item_at_point(root_wnd, pt) {
                             coordinator_clone.duplicate_tab(
-                                root_hwnd,
+                                root_wnd,
                                 Some(&tab_title),
                                 Some(tab_index),
                             );
                         }
                     });
+                if spawn_res.is_err() {
+                    DOUBLE_CLICK_IN_FLIGHT.store(false, Ordering::SeqCst);
                 }
+            } else {
+                DOUBLE_CLICK_IN_FLIGHT.store(false, Ordering::SeqCst);
             }
         }
     }

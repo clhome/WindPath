@@ -27,7 +27,7 @@ use win32::events::{WM_WINDPATH_FOREGROUND, WinEventHookGuard, get_active_foregr
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -41,9 +41,9 @@ use windows::core::w;
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, IsWindow,
-    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
-    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    KillTimer, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetTimer, TranslateMessage, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const HOTKEY_ID: i32 = 101;
@@ -58,8 +58,6 @@ const WM_WINDPATH_CANDIDATES_REFRESH: u32 = 0x0400 + 106;
 /// 悬浮条展示期间的候选列表自动轮询定时器 ID 与间隔（ms）
 const TIMER_CANDIDATES_POLL: usize = 1;
 const CANDIDATES_POLL_INTERVAL_MS: u32 = 700;
-/// 防止短时间内重复拉起多个并发候选刷新线程
-static CANDIDATES_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// 用户显式触发的一次性探测结果回传（审计报告 U-01）
 const WM_WINDPATH_EXPLICIT_PROBE_RESULT: u32 = 0x0400 + 107;
 /// 发现新版本回传通知（由后台启动检测线程投递）
@@ -476,6 +474,17 @@ unsafe extern "system" fn host_wnd_proc(
                 });
             }
             LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let event = wparam.0 as u32;
+            if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                with_state(|state| {
+                    if let Some(mgr) = &state.monitor_manager {
+                        mgr.notify_system_resumed();
+                    }
+                });
+            }
+            LRESULT(1)
         }
         WM_WINDPATH_EXPLICIT_PROBE_RESULT => {
             // 显式探测已在后台线程完成，这里只排空通道并应用结果（零等待）。
@@ -1018,50 +1027,19 @@ fn stop_candidates_poll_timer() {
     }
 }
 
-/// 后台等待一轮扫描完成后，请宿主消息线程增量刷新候选列表（带并发防重入保护）。
+/// 复用常驻 `WindPath-ManagerScan` worker 提交非阻塞扫描，完成后直接投递刷新消息（零短命线程）。
 fn schedule_candidates_refresh(dialog_hwnd: HWND, config: &AppConfig) {
-    let explorer = config.enable_win11_tabs;
-    let dopus = config.enable_dopus;
-    if !(explorer || dopus) {
-        return;
-    }
     let host_raw = HOST_HWND.load(Ordering::SeqCst) as usize;
     if host_raw == 0 {
         return;
     }
-    if CANDIDATES_REFRESH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let dlg_raw = dialog_hwnd.0 as usize;
-    let budget = if managers::scanner::has_cached_result() {
-        managers::scanner::DEFAULT_BUDGET
-    } else {
-        managers::scanner::FIRST_SCAN_BUDGET
-    };
-
-    let spawn_res = thread::Builder::new()
-        .name("WindPath-CandidatesRefresh".to_string())
-        .spawn(move || {
-            // 这轮扫描在后台线程完成（可能因挂起的管理器而用到整个预算），
-            // 完成后复位在途标志并投递增量刷新消息，绝不阻塞宿主消息线程。
-            let _ = managers::scanner::scan_within(explorer, dopus, budget);
-            CANDIDATES_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
-            unsafe {
-                let host_ptr = HOST_HWND.load(Ordering::SeqCst);
-                if host_ptr.is_null() {
-                    return;
-                }
-                let _ = PostMessageW(
-                    Some(HWND(host_ptr as *mut _)),
-                    WM_WINDPATH_CANDIDATES_REFRESH,
-                    WPARAM(dlg_raw),
-                    LPARAM(0),
-                );
-            }
-        });
-    if spawn_res.is_err() {
-        CANDIDATES_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
-    }
+    managers::scanner::request_async_scan_notify(
+        config.enable_win11_tabs,
+        config.enable_dopus,
+        host_raw,
+        WM_WINDPATH_CANDIDATES_REFRESH,
+        dialog_hwnd.0 as usize,
+    );
 }
 
 /// Win+E 接管后等待新标签在 Shell COM 中注册的轮询次数与间隔（合计 800ms）。

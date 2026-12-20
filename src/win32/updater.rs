@@ -6,7 +6,7 @@
 //! 严格控制 5 秒超时，遵循“访问失败立即静默放弃，绝不重试，绝不打扰用户”原则。
 
 use std::ptr;
-use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows::Win32::Foundation::{GetLastError, GlobalFree, HGLOBAL};
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
     WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_PROXY,
@@ -20,6 +20,24 @@ use windows::core::{PCWSTR, w};
 
 /// 官方 Release 页面兜底下载地址
 pub const DEFAULT_RELEASES_URL: &str = "https://github.com/clhome/WindPath/releases";
+/// 允许交给 ShellExecuteW 打开的官方 Release URL 严格前缀白名单
+const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/clhome/WindPath/";
+/// WinHTTP 安全握手失败错误码（含证书吊销服务器不可达等场景）
+const ERROR_WINHTTP_SECURE_FAILURE: u32 = 12175;
+
+/// 校验并归一化更新下载链接：仅允许官方 GitHub 仓库的 HTTPS 链接，其余一律回退兜底地址，
+/// 杜绝被篡改的 `file://`、本地路径或第三方钓鱼链接直接交给 `ShellExecuteW` 执行。
+pub fn sanitize_download_url(raw: Option<&str>) -> String {
+    match raw.map(str::trim) {
+        Some(url)
+            if url.starts_with(ALLOWED_RELEASE_URL_PREFIX)
+                && !url.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            url.to_string()
+        }
+        _ => DEFAULT_RELEASES_URL.to_string(),
+    }
+}
 
 /// GitHub API Release 简要信息
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -176,9 +194,9 @@ fn fetch_latest_release_json() -> Option<String> {
                 .encode_utf16()
                 .collect();
         let mut sent = WinHttpSendRequest(request, Some(&headers), None, 0, 0, 0);
-        if sent.is_err() {
-            // 若遇到安全握手错误（例如在国内网络环境下 DigiCert OCSP/CRL 吊销服务器不可达返回 12175: ERROR_WINHTTP_SECURE_FAILURE），
-            // 尝试设置忽略吊销校验并重试一次，避免因吊销服务器脱机阻断版本检测。
+        if sent.is_err() && GetLastError().0 == ERROR_WINHTTP_SECURE_FAILURE {
+            // 仅在明确命中 12175 (ERROR_WINHTTP_SECURE_FAILURE，例如国内网络环境下 DigiCert OCSP/CRL
+            // 吊销服务器不可达) 时，尝试设置忽略吊销校验并重试一次，不放宽其它 TLS/网络错误。
             const SECURITY_FLAG_IGNORE_REVOCATION: u32 = 0x0000_0080;
             let sec_flags: u32 = SECURITY_FLAG_IGNORE_REVOCATION;
             let _ = WinHttpSetOption(
@@ -263,10 +281,7 @@ pub fn check_for_updates_quietly(current_version: &str) -> Option<UpdateCheckRes
     let release: GitHubRelease = serde_json::from_str(&json_text).ok()?;
 
     if is_newer_version(&release.tag_name, current_version) {
-        let download_url = release
-            .html_url
-            .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_string());
+        let download_url = sanitize_download_url(release.html_url.as_deref());
         Some(UpdateCheckResult {
             latest_version: release.tag_name,
             download_url,
@@ -360,11 +375,36 @@ mod tests {
             "html_url": ""
         }"#;
         let release: GitHubRelease = serde_json::from_str(sample_json).unwrap();
-        let download_url = release
-            .html_url
-            .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_string());
-        assert_eq!(download_url, DEFAULT_RELEASES_URL);
+        assert_eq!(
+            sanitize_download_url(release.html_url.as_deref()),
+            DEFAULT_RELEASES_URL
+        );
+        // 合法官方 Release 链接允许通过
+        assert_eq!(
+            sanitize_download_url(Some(
+                "https://github.com/clhome/WindPath/releases/tag/v1.3.0"
+            )),
+            "https://github.com/clhome/WindPath/releases/tag/v1.3.0"
+        );
+        // 非法协议、本地路径、第三方域名与含空白字符的 URL 一律拦截回退
+        assert_eq!(
+            sanitize_download_url(Some("file:///C:/Windows/System32/calc.exe")),
+            DEFAULT_RELEASES_URL
+        );
+        assert_eq!(
+            sanitize_download_url(Some("http://github.com/clhome/WindPath/releases")),
+            DEFAULT_RELEASES_URL
+        );
+        assert_eq!(
+            sanitize_download_url(Some("https://evil.example.com/clhome/WindPath/releases")),
+            DEFAULT_RELEASES_URL
+        );
+        assert_eq!(
+            sanitize_download_url(Some(
+                "https://github.com/clhome/WindPath/releases/tag/v1.3.0 calc.exe"
+            )),
+            DEFAULT_RELEASES_URL
+        );
     }
 
     #[test]

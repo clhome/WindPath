@@ -5,17 +5,145 @@
 
 use crate::monitor::metrics::MetricsSnapshot;
 use crate::rules::MonitorConfig;
+use std::cell::RefCell;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
     DT_CALCRECT, DT_LEFT, DT_NOCLIP, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
     FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, FillRect,
-    GetTextExtentPoint32W, HDC, HGDIOBJ, PS_SOLID, Polyline, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, PS_SOLID, Polyline, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::w;
+
+/// 复用任务栏监控条的离屏 32bpp DIB、内存 DC 与字体，避免每秒刷新反复创建/销毁 GDI 对象。
+struct BarGdiCache {
+    mem_dc: HDC,
+    hbitmap: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits_ptr: *mut core::ffi::c_void,
+    width: i32,
+    height: i32,
+    font: HFONT,
+    font_size: i32,
+}
+
+impl BarGdiCache {
+    unsafe fn create(screen_dc: HDC, width: i32, height: i32, font_size: i32) -> Option<Self> {
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.0.is_null() {
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbitmap =
+            match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+                Ok(bmp) if !bits_ptr.is_null() => bmp,
+                Ok(bmp) => {
+                    let _ = DeleteObject(HGDIOBJ(bmp.0 as _));
+                    let _ = DeleteDC(mem_dc);
+                    return None;
+                }
+                Err(_) => {
+                    let _ = DeleteDC(mem_dc);
+                    return None;
+                }
+            };
+
+        let old_bmp = SelectObject(mem_dc, HGDIOBJ(hbitmap.0 as _));
+        let font = CreateFontW(
+            font_size,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(1),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(5), // 5 = CLEARTYPE_QUALITY
+            0,
+            w!("Microsoft YaHei UI"),
+        );
+
+        Some(Self {
+            mem_dc,
+            hbitmap,
+            old_bmp,
+            bits_ptr,
+            width,
+            height,
+            font,
+            font_size,
+        })
+    }
+
+    unsafe fn ensure_font(&mut self, font_size: i32) {
+        if self.font_size != font_size {
+            if !self.font.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.font.0 as _));
+            }
+            self.font = CreateFontW(
+                font_size,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(1),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5),
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            self.font_size = font_size;
+        }
+    }
+}
+
+impl Drop for BarGdiCache {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.0.is_null() {
+                let _ = SelectObject(self.mem_dc, self.old_bmp);
+            }
+            if !self.hbitmap.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.hbitmap.0 as _));
+            }
+            if !self.font.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.font.0 as _));
+            }
+            if !self.mem_dc.0.is_null() {
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// 任务栏监控条仅在 UI 线程渲染，使用 thread_local 缓存离屏画布与字体，避免跨线程同步开销
+    static BAR_GDI_CACHE: RefCell<Option<BarGdiCache>> = const { RefCell::new(None) };
+}
 
 /// 动态列布局信息
 pub struct LayoutInfo {
@@ -125,151 +253,125 @@ pub unsafe fn render_bar_window(
 
     let width = layout.total_width;
     let height = layout.total_height;
+    let font_size = (-12.0 * scale).round() as i32;
 
     let screen_dc = windows::Win32::Graphics::Gdi::GetDC(None);
-    let mem_dc = CreateCompatibleDC(Some(screen_dc));
 
-    // 创建 32 位 ARGB DIBSection
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-    let dib_bitmap = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
-
-    if dib_bitmap.is_err() || bits_ptr.is_null() {
-        let _ = DeleteDC(mem_dc);
-        let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
-        return;
-    }
-
-    let hbitmap = dib_bitmap.unwrap();
-    let old_bmp = SelectObject(mem_dc, HGDIOBJ(hbitmap.0 as _));
-
-    // 1. 初始化 32bpp 像素内存为沉稳深色背景（预乘 Alpha）
-    let pixel_count = (width * height) as usize;
-    let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
-
-    // 将用户设置的 opacity (50%~100%) 精确映射为 0~255 Alpha
-    let alpha_ratio = (config.opacity as f32 / 100.0).clamp(0.5, 1.0);
-    let base_alpha = (alpha_ratio * 255.0).round() as u32;
-
-    // 沉稳纯净底色（深色模式深灰黑 RGB(24, 24, 26)，浅色模式浅灰白 RGB(245, 245, 248)）
-    let (bg_r, bg_g, bg_b) = if is_dark_theme {
-        (24u32, 24u32, 26u32)
-    } else {
-        (245u32, 245u32, 248u32)
-    };
-
-    let premul_r = (bg_r * base_alpha) / 255;
-    let premul_g = (bg_g * base_alpha) / 255;
-    let premul_b = (bg_b * base_alpha) / 255;
-    let premul_bg_pixel = (base_alpha << 24) | (premul_r << 16) | (premul_g << 8) | premul_b;
-
-    pixels.fill(premul_bg_pixel);
-
-    // 2. 绘制实时历史折线波形背景(如开启)
-    if config.show_graph_bg
-        && let Some(col) = layout.col_cpu_mem.as_ref()
-    {
-        draw_waveform_graph_gdi(mem_dc, snapshot, col, scale, is_dark_theme);
-    }
-
-    // 3. 采用 Windows 原生 ClearType 亚像素引擎绘制文字
-    SetBkMode(mem_dc, TRANSPARENT);
-
-    let font_size = (-12.0 * scale).round() as i32;
-    let font = CreateFontW(
-        font_size,
-        0,
-        0,
-        0,
-        FW_NORMAL.0 as i32,
-        0,
-        0,
-        0,
-        FONT_CHARSET(1),
-        FONT_OUTPUT_PRECISION(0),
-        FONT_CLIP_PRECISION(0),
-        FONT_QUALITY(5), // 5 = CLEARTYPE_QUALITY
-        0,
-        w!("Microsoft YaHei UI"),
-    );
-    let old_font = SelectObject(mem_dc, HGDIOBJ(font.0 as _));
-
-    let text_color_pri = if is_dark_theme {
-        COLORREF(0x00FFFFFF) // 纯白 (0x00BBGGRR)
-    } else {
-        COLORREF(0x001A1A1A) // 深炭黑
-    };
-    SetTextColor(mem_dc, text_color_pri);
-
-    // 4. 绘制各列指标
-    if let Some(col) = &layout.col_net {
-        draw_network_column(mem_dc, col, snapshot, text_color_pri);
-    }
-
-    if let Some(col) = &layout.col_cpu_mem {
-        draw_cpu_mem_column(mem_dc, col, snapshot, config, text_color_pri);
-    }
-
-    if let Some(col) = &layout.col_gpu_disk {
-        draw_gpu_disk_column(mem_dc, col, snapshot, config, text_color_pri);
-    }
-
-    if let (Some(col), Some(percent)) = (&layout.col_battery, snapshot.details.battery_percent) {
-        draw_battery_bar_gdi(mem_dc, col, percent, snapshot.details.is_ac_online, scale);
-    }
-
-    let _ = SelectObject(mem_dc, old_font);
-    let _ = DeleteObject(HGDIOBJ(font.0 as _));
-
-    // 5. 平滑保证 Alpha 通道底限，彻底杜绝文字边缘硬化发虚
-    for p in pixels.iter_mut() {
-        let a = (*p >> 24) & 0xFF;
-        if a < base_alpha {
-            *p = (*p & 0x00FFFFFF) | (base_alpha << 24);
+    BAR_GDI_CACHE.with(|cell| {
+        let mut cache_slot = cell.borrow_mut();
+        let need_rebuild = match cache_slot.as_ref() {
+            Some(c) => c.width != width || c.height != height,
+            None => true,
+        };
+        if need_rebuild {
+            // 先释放旧缓存再创建新画布，防止瞬间双倍占用 GDI 资源
+            *cache_slot = None;
+            *cache_slot = BarGdiCache::create(screen_dc, width, height, font_size);
         }
-    }
 
-    // 6. 调用 UpdateLayeredWindow 合成上屏
-    let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
+        let Some(cache) = cache_slot.as_mut() else {
+            return;
+        };
+        cache.ensure_font(font_size);
 
-    let pt_src = POINT { x: 0, y: 0 };
-    let size = SIZE {
-        cx: width,
-        cy: height,
-    };
+        let mem_dc = cache.mem_dc;
+        let bits_ptr = cache.bits_ptr;
 
-    let _ = UpdateLayeredWindow(
-        hwnd,
-        Some(screen_dc),
-        None,
-        Some(&size),
-        Some(mem_dc),
-        Some(&pt_src),
-        COLORREF(0),
-        Some(&blend),
-        ULW_ALPHA,
-    );
+        // 1. 初始化 32bpp 像素内存为沉稳深色背景（预乘 Alpha）
+        let pixel_count = (width * height) as usize;
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
 
-    let _ = SelectObject(mem_dc, old_bmp);
-    let _ = DeleteObject(HGDIOBJ(hbitmap.0 as _));
-    let _ = DeleteDC(mem_dc);
+        // 将用户设置的 opacity (50%~100%) 精确映射为 0~255 Alpha
+        let alpha_ratio = (config.opacity as f32 / 100.0).clamp(0.5, 1.0);
+        let base_alpha = (alpha_ratio * 255.0).round() as u32;
+
+        // 沉稳纯净底色（深色模式深灰黑 RGB(24, 24, 26)，浅色模式浅灰白 RGB(245, 245, 248)）
+        let (bg_r, bg_g, bg_b) = if is_dark_theme {
+            (24u32, 24u32, 26u32)
+        } else {
+            (245u32, 245u32, 248u32)
+        };
+
+        let premul_r = (bg_r * base_alpha) / 255;
+        let premul_g = (bg_g * base_alpha) / 255;
+        let premul_b = (bg_b * base_alpha) / 255;
+        let premul_bg_pixel = (base_alpha << 24) | (premul_r << 16) | (premul_g << 8) | premul_b;
+
+        pixels.fill(premul_bg_pixel);
+
+        // 2. 绘制实时历史折线波形背景(如开启)
+        if config.show_graph_bg
+            && let Some(col) = layout.col_cpu_mem.as_ref()
+        {
+            draw_waveform_graph_gdi(mem_dc, snapshot, col, scale, is_dark_theme);
+        }
+
+        // 3. 采用 Windows 原生 ClearType 亚像素引擎绘制文字（复用缓存 HFONT）
+        SetBkMode(mem_dc, TRANSPARENT);
+        let old_font = SelectObject(mem_dc, HGDIOBJ(cache.font.0 as _));
+
+        let text_color_pri = if is_dark_theme {
+            COLORREF(0x00FFFFFF) // 纯白 (0x00BBGGRR)
+        } else {
+            COLORREF(0x001A1A1A) // 深炭黑
+        };
+        SetTextColor(mem_dc, text_color_pri);
+
+        // 4. 绘制各列指标
+        if let Some(col) = &layout.col_net {
+            draw_network_column(mem_dc, col, snapshot, text_color_pri);
+        }
+
+        if let Some(col) = &layout.col_cpu_mem {
+            draw_cpu_mem_column(mem_dc, col, snapshot, config, text_color_pri);
+        }
+
+        if let Some(col) = &layout.col_gpu_disk {
+            draw_gpu_disk_column(mem_dc, col, snapshot, config, text_color_pri);
+        }
+
+        if let (Some(col), Some(percent)) = (&layout.col_battery, snapshot.details.battery_percent)
+        {
+            draw_battery_bar_gdi(mem_dc, col, percent, snapshot.details.is_ac_online, scale);
+        }
+
+        let _ = SelectObject(mem_dc, old_font);
+
+        // 5. 平滑保证 Alpha 通道底限，彻底杜绝文字边缘硬化发虚
+        for p in pixels.iter_mut() {
+            let a = (*p >> 24) & 0xFF;
+            if a < base_alpha {
+                *p = (*p & 0x00FFFFFF) | (base_alpha << 24);
+            }
+        }
+
+        // 6. 调用 UpdateLayeredWindow 合成上屏
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+        let pt_src = POINT { x: 0, y: 0 };
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            Some(screen_dc),
+            None,
+            Some(&size),
+            Some(mem_dc),
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+    });
+
     let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen_dc);
 }
 
