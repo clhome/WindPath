@@ -27,11 +27,11 @@ use win32::events::{WM_WINDPATH_FOREGROUND, WinEventHookGuard, get_active_foregr
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
 use std::time::Duration;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -40,9 +40,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
 use windows::core::w;
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsWindow, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, TranslateMessage, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, IsWindow,
+    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
+    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 const HOTKEY_ID: i32 = 101;
@@ -52,8 +53,13 @@ const WM_WINDPATH_INJECT_FAILED: u32 = 0x0400 + 103;
 const WM_WINDPATH_WINE_TO_TAB: u32 = tab::keyboard::WM_WINDPATH_WINE_TO_TAB;
 /// 后台文件管理器扫描结果回传（携带 generation + 目标 HWND，报告 P1-02）
 const WM_WINDPATH_MANAGER_SCAN_RESULT: u32 = 0x0400 + 105;
-/// 后台首轮扫描完成，请宿主重绘一次对话框候选列表（P1-02 冷启动补偿）
+/// 后台扫描完成，请宿主增量刷新当前可见的对话框候选列表
 const WM_WINDPATH_CANDIDATES_REFRESH: u32 = 0x0400 + 106;
+/// 悬浮条展示期间的候选列表自动轮询定时器 ID 与间隔（ms）
+const TIMER_CANDIDATES_POLL: usize = 1;
+const CANDIDATES_POLL_INTERVAL_MS: u32 = 700;
+/// 防止短时间内重复拉起多个并发候选刷新线程
+static CANDIDATES_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// 用户显式触发的一次性探测结果回传（审计报告 U-01）
 const WM_WINDPATH_EXPLICIT_PROBE_RESULT: u32 = 0x0400 + 107;
 /// 发现新版本回传通知（由后台启动检测线程投递）
@@ -159,8 +165,6 @@ pub struct AppState {
     /// 放在 `AppState`（而非 scanner 侧）是因为采纳决策由宿主消息线程依据
     /// `manager_scan_generation` 与当前前台窗口做出，scanner 无从得知该判定。
     pub manager_scan_stale_dropped: u64,
-    /// 已为哪个对话框补刷过一次候选列表（冷启动补偿只做一次）
-    pub refreshed_dialog: Option<HWND>,
     /// 启动时异步查询到的可用新版本信息（若有）
     pub available_update: Option<win32::updater::UpdateCheckResult>,
     /// 后台文件管理器扫描结果回传通道的接收端（宿主消息线程独占）
@@ -295,7 +299,6 @@ fn main() {
             retried_dialog: None,
             manager_scan_generation: 0,
             manager_scan_stale_dropped: 0,
-            refreshed_dialog: None,
             available_update: None,
             scan_rx,
             probe_rx,
@@ -429,41 +432,46 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_WINDPATH_CANDIDATES_REFRESH => {
-            // 后台首轮扫描完成后的冷启动补刷：仅在仍停留在同一对话框时重绘候选列表。
+            // 后台扫描完成后的增量刷新：只要悬浮条仍可见且仍绑定在同一对话框，
+            // 就直接消费刚刚扫出的最新缓存（不再二次触发扫描），无变化时零重绘。
             let raw = wparam.0;
             if raw != 0 {
                 with_state(|state| {
                     let dlg = HWND(raw as *mut _);
-                    let current_fg = win32::events::get_active_foreground_window();
-                    let still_same = current_fg == dlg
-                        || dialog::detector::find_dialog_root(current_fg)
-                            == dialog::detector::find_dialog_root(dlg);
-                    if still_same
-                        && let Some(dlg_info) = detect_file_dialog(dlg)
-                        && !state.config.is_blacklisted(&dlg_info.process_name)
-                    {
-                        let candidates = state.tracker.get_all_candidates(&state.config);
-                        // 审计报告 U-01 / U-01A：按钮只消费「与当前对话框打开事件绑定」的
-                        // 不可变快照（generation 复用），授权开关只决定快照是否冻结，
-                        // 这里不发起任何探测。
-                        let probe_targets = managers::explicit_probe::bar_probe_targets(
-                            dlg_info.hwnd.0 as usize,
-                            [state.config.enable_totalcmd, state.config.enable_xyplorer],
-                        );
-                        if let Some(bar) = &mut state.floating_bar {
-                            let edit_target = dlg_info.file_name_edit_hwnd.unwrap_or(dlg_info.hwnd);
-                            bar.show(
-                                dlg_info.hwnd,
-                                edit_target,
-                                dlg_info.rect,
-                                candidates,
-                                state.config.floating_bar_opacity,
-                                state.config.language.clone(),
-                                dlg_info.kind,
-                                probe_targets,
-                                &state.config.hotkey,
-                            );
+                    let Some(bar) = &mut state.floating_bar else {
+                        return;
+                    };
+                    if !bar.is_visible() {
+                        stop_candidates_poll_timer();
+                        return;
+                    }
+                    if bar.target_dialog().map(|(d, _, _)| d) != Some(dlg) {
+                        return;
+                    }
+                    let mut rect = RECT::default();
+                    if unsafe { GetWindowRect(dlg, &mut rect).is_err() } {
+                        return;
+                    }
+                    let candidates = state.tracker.get_cached_candidates(&state.config);
+                    bar.update_candidates(candidates, rect);
+                });
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_CANDIDATES_POLL {
+                with_state(|state| {
+                    let target = state.floating_bar.as_ref().and_then(|bar| {
+                        if bar.is_visible() {
+                            bar.target_dialog().map(|(d, _, _)| d)
+                        } else {
+                            None
                         }
+                    });
+                    if let Some(dlg) = target {
+                        schedule_candidates_refresh(dlg, &state.config);
+                    } else {
+                        stop_candidates_poll_timer();
                     }
                 });
             }
@@ -816,14 +824,6 @@ fn on_foreground_window_changed_impl(state: &mut AppState, fg_hwnd: HWND, retry_
         }
 
         let candidates = state.tracker.get_all_candidates(&state.config);
-        // 是否已经包含“跨进程来源”（资源管理器/第三方管理器）。
-        // 若没有，说明后台快照尚未就绪：先展示历史/收藏/系统目录，稍后补刷一次。
-        let has_cross_process_source = candidates.iter().any(|c| {
-            matches!(
-                c.source.as_str(),
-                "资源管理器" | "Directory Opus" | "Total Commander" | "XYplorer"
-            )
-        });
 
         crate::dialog::detector::log_debug(&format!(
             "MAIN: Dlg detected! hwnd=0x{:X} title='{}' bar_is_some={} candidates={}",
@@ -854,18 +854,15 @@ fn on_foreground_window_changed_impl(state: &mut AppState, fg_hwnd: HWND, retry_
                 probe_targets,
                 &state.config.hotkey,
             );
+            if bar.is_visible() {
+                start_candidates_poll_timer();
+                // 立即安排一轮后台异步刷新，确保切回对话框后迅速同步刚切换过的本地路径
+                schedule_candidates_refresh(dlg_info.hwnd, &state.config);
+            }
         } else {
             crate::dialog::detector::log_debug(
                 "MAIN: 检测到对话框，但悬浮吸附条未创建（floating_bar=None），无法展示",
             );
-        }
-
-        // 冷启动补偿：首轮后台扫描可能尚未完成（例如用户没先聚焦过任何文件管理器），
-        // 此时先展示历史/收藏/系统目录，并在扫描完成后请宿主重绘一次候选列表。
-        // 每个对话框只补刷一次，避免重绘干扰用户操作。
-        if !has_cross_process_source && state.refreshed_dialog != Some(dlg_info.hwnd) {
-            state.refreshed_dialog = Some(dlg_info.hwnd);
-            schedule_candidates_refresh(dlg_info.hwnd, &state.config);
         }
 
         // 避免对同一个对话框实例重复触发秒切
@@ -982,11 +979,6 @@ fn on_foreground_window_changed_impl(state: &mut AppState, fg_hwnd: HWND, retry_
 
         // 明确离开对话框或多次重试超时后仍非对话框时，隐藏悬浮吸附条；
         // 同时清理已销毁对话框残留的秒切标记，避免窗口句柄被复用后 AutoSwitch 被永久拦截
-        if let Some(prev) = state.refreshed_dialog
-            && !unsafe { IsWindow(Some(prev)).as_bool() }
-        {
-            state.refreshed_dialog = None;
-        }
         if let Some(prev) = state.last_switched_dialog
             && !unsafe { IsWindow(Some(prev)).as_bool() }
         {
@@ -997,13 +989,47 @@ fn on_foreground_window_changed_impl(state: &mut AppState, fg_hwnd: HWND, retry_
         if let Some(bar) = &state.floating_bar {
             bar.hide();
         }
+        stop_candidates_poll_timer();
     }
 }
 
-/// 后台等待一轮扫描完成后，请宿主消息线程重绘一次候选列表（P1-02 冷启动补偿）。
+/// 启动悬浮条展示期间的候选列表低频轮询定时器（仅在悬浮条可见时运行）
+fn start_candidates_poll_timer() {
+    let host_ptr = HOST_HWND.load(Ordering::SeqCst);
+    if !host_ptr.is_null() {
+        unsafe {
+            let _ = SetTimer(
+                Some(HWND(host_ptr as *mut _)),
+                TIMER_CANDIDATES_POLL,
+                CANDIDATES_POLL_INTERVAL_MS,
+                None,
+            );
+        }
+    }
+}
+
+/// 停止候选列表轮询定时器
+fn stop_candidates_poll_timer() {
+    let host_ptr = HOST_HWND.load(Ordering::SeqCst);
+    if !host_ptr.is_null() {
+        unsafe {
+            let _ = KillTimer(Some(HWND(host_ptr as *mut _)), TIMER_CANDIDATES_POLL);
+        }
+    }
+}
+
+/// 后台等待一轮扫描完成后，请宿主消息线程增量刷新候选列表（带并发防重入保护）。
 fn schedule_candidates_refresh(dialog_hwnd: HWND, config: &AppConfig) {
+    let explorer = config.enable_win11_tabs;
+    let dopus = config.enable_dopus;
+    if !(explorer || dopus) {
+        return;
+    }
     let host_raw = HOST_HWND.load(Ordering::SeqCst) as usize;
     if host_raw == 0 {
+        return;
+    }
+    if CANDIDATES_REFRESH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return;
     }
     let dlg_raw = dialog_hwnd.0 as usize;
@@ -1012,26 +1038,30 @@ fn schedule_candidates_refresh(dialog_hwnd: HWND, config: &AppConfig) {
     } else {
         managers::scanner::FIRST_SCAN_BUDGET
     };
-    let explorer = config.enable_win11_tabs;
-    let dopus = config.enable_dopus;
 
-    thread::spawn(move || {
-        // 这轮扫描在后台线程完成（可能因挂起的管理器而用到整个预算），
-        // 完成后只投递一个“重绘”消息，绝不阻塞宿主消息线程。
-        let _ = managers::scanner::scan_within(explorer, dopus, budget);
-        unsafe {
-            let host_ptr = HOST_HWND.load(Ordering::SeqCst);
-            if host_ptr.is_null() {
-                return;
+    let spawn_res = thread::Builder::new()
+        .name("WindPath-CandidatesRefresh".to_string())
+        .spawn(move || {
+            // 这轮扫描在后台线程完成（可能因挂起的管理器而用到整个预算），
+            // 完成后复位在途标志并投递增量刷新消息，绝不阻塞宿主消息线程。
+            let _ = managers::scanner::scan_within(explorer, dopus, budget);
+            CANDIDATES_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+            unsafe {
+                let host_ptr = HOST_HWND.load(Ordering::SeqCst);
+                if host_ptr.is_null() {
+                    return;
+                }
+                let _ = PostMessageW(
+                    Some(HWND(host_ptr as *mut _)),
+                    WM_WINDPATH_CANDIDATES_REFRESH,
+                    WPARAM(dlg_raw),
+                    LPARAM(0),
+                );
             }
-            let _ = PostMessageW(
-                Some(HWND(host_ptr as *mut _)),
-                WM_WINDPATH_CANDIDATES_REFRESH,
-                WPARAM(dlg_raw),
-                LPARAM(0),
-            );
-        }
-    });
+        });
+    if spawn_res.is_err() {
+        CANDIDATES_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Win+E 接管后等待新标签在 Shell COM 中注册的轮询次数与间隔（合计 800ms）。
@@ -1185,6 +1215,7 @@ fn on_hotkey_triggered(state: &mut AppState) {
             && bar.target_dialog().map(|(d, _, _)| d) == Some(dlg_info.hwnd)
         {
             bar.hide();
+            stop_candidates_poll_timer();
             return;
         }
         let candidates = state.tracker.get_all_candidates(&state.config);
@@ -1205,6 +1236,10 @@ fn on_hotkey_triggered(state: &mut AppState) {
                 probe_targets,
                 &state.config.hotkey,
             );
+            if bar.is_visible() {
+                start_candidates_poll_timer();
+                schedule_candidates_refresh(dlg_info.hwnd, &state.config);
+            }
         }
     }
 }
@@ -1491,7 +1526,6 @@ mod tests {
             retried_dialog: None,
             manager_scan_generation: 0,
             manager_scan_stale_dropped: 0,
-            refreshed_dialog: None,
             available_update: None,
             scan_rx: rx,
             probe_rx,

@@ -2,12 +2,16 @@
 
 use std::path::Path;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
-    IServiceProvider,
+    CoTaskMemFree, IServiceProvider,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Shell::{IShellBrowser, IShellWindows, IWebBrowser2, ShellWindows};
+use windows::Win32::UI::Shell::{
+    GPFIDL_DEFAULT, IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, IWebBrowser2,
+    SHGetPathFromIDListEx, ShellWindows,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GW_HWNDNEXT, GetClassNameW, GetForegroundWindow, GetWindow, IsWindow,
     IsWindowVisible,
@@ -49,56 +53,50 @@ pub fn get_explorer_folders() -> Vec<ExplorerFolder> {
                         .map(|h| HWND(h.0 as *mut _))
                         .unwrap_or_default();
 
-                    // 严格过滤无效窗口与不可见窗口
-                    if hwnd.0.is_null()
-                        || !IsWindow(Some(hwnd)).as_bool()
-                        || !IsWindowVisible(hwnd).as_bool()
-                    {
+                    // 严格过滤无效窗口与幽灵隐藏窗口，同时兼容跨虚拟桌面（Shell cloaked）的真实资源管理器窗口
+                    if !is_live_explorer_window(hwnd) {
                         continue;
                     }
 
-                    if let Ok(url_bstr) = browser.LocationURL() {
-                        let url = url_bstr.to_string();
-                        if let Some(path) = parse_file_url(&url)
-                            && ((path.len() >= 2 && &path[1..2] == ":") || path.starts_with("\\\\"))
+                    let shell_browser = query_shell_browser(&browser);
+                    if let Some(path) = resolve_browser_path(&browser, shell_browser.as_ref()) {
+                        let title = browser
+                            .LocationName()
+                            .ok()
+                            .map(|n| n.to_string())
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                Path::new(&path)
+                                    .file_name()
+                                    .map(|f| f.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| path.clone())
+                            });
+
+                        // 核心：基于 ShellTabWindowClass 精准识别 Win11 多标签页活动状态
+                        let mut is_active = false;
+                        let tab_sub_hwnd = shell_browser.as_ref().and_then(get_shell_browser_hwnd);
+
+                        if let Some(top_exp) = top_explorer
+                            && hwnd == top_exp
                         {
-                            let title = browser
-                                .LocationName()
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|_| {
-                                    Path::new(&path)
-                                        .file_name()
-                                        .map(|f| f.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| path.clone())
-                                });
-
-                            // 核心：基于 ShellTabWindowClass 精准识别 Win11 多标签页活动状态
-                            let mut is_active = false;
-                            let tab_sub_hwnd = get_browser_tab_hwnd(&browser);
-
-                            if let Some(top_exp) = top_explorer
-                                && hwnd == top_exp
+                            if let (Some(my_tab), Some(active_tab)) = (tab_sub_hwnd, top_active_tab)
                             {
-                                if let (Some(my_tab), Some(active_tab)) =
-                                    (tab_sub_hwnd, top_active_tab)
-                                {
-                                    // 多标签页窗口：严格匹配 Z-Order 顶层活跃 Tab
-                                    if my_tab == active_tab {
-                                        is_active = true;
-                                    }
-                                } else if top_active_tab.is_none() {
-                                    // 经典单窗口或无标签页模式：顶级窗口匹配即为 active
+                                // 多标签页窗口：严格匹配 Z-Order 顶层活跃 Tab
+                                if my_tab == active_tab {
                                     is_active = true;
                                 }
+                            } else if top_active_tab.is_none() {
+                                // 经典单窗口或无标签页模式：顶级窗口匹配即为 active
+                                is_active = true;
                             }
-
-                            results.push(ExplorerFolder {
-                                path,
-                                title,
-                                is_active,
-                                hwnd,
-                            });
                         }
+
+                        results.push(ExplorerFolder {
+                            path,
+                            title,
+                            is_active,
+                            hwnd,
+                        });
                     }
                 }
             }
@@ -111,18 +109,119 @@ pub fn get_explorer_folders() -> Vec<ExplorerFolder> {
     results
 }
 
+/// 从 IWebBrowser2 查询对应的 IShellBrowser 接口（复用于 Tab 句柄识别与 PIDL 路径反解）
+fn query_shell_browser(browser: &IWebBrowser2) -> Option<IShellBrowser> {
+    unsafe {
+        browser
+            .cast::<IServiceProvider>()
+            .ok()
+            .and_then(|sp| sp.QueryService::<IShellBrowser>(&IShellBrowser::IID).ok())
+    }
+}
+
+/// 从 IShellBrowser 提取其对应的 ShellTabWindowClass 句柄
+fn get_shell_browser_hwnd(sb: &IShellBrowser) -> Option<HWND> {
+    unsafe {
+        sb.GetWindow()
+            .ok()
+            .filter(|tab_hwnd| !tab_hwnd.0.is_null() && IsWindow(Some(*tab_hwnd)).as_bool())
+    }
+}
+
 /// 尝试从 IWebBrowser2 提取其对应的 ShellTabWindowClass 句柄
 pub fn get_browser_tab_hwnd(browser: &IWebBrowser2) -> Option<HWND> {
+    query_shell_browser(browser)
+        .as_ref()
+        .and_then(get_shell_browser_hwnd)
+}
+
+/// 判断资源管理器窗口是否存活且处于有效展示态（兼容跨虚拟桌面被 Shell cloak 的窗口）
+fn is_live_explorer_window(hwnd: HWND) -> bool {
     unsafe {
-        if let Ok(sp) = browser.cast::<IServiceProvider>()
-            && let Ok(sb) = sp.QueryService::<IShellBrowser>(&IShellBrowser::IID)
-            && let Ok(tab_hwnd) = sb.GetWindow()
-            && !tab_hwnd.0.is_null()
-            && IsWindow(Some(tab_hwnd)).as_bool()
-        {
-            return Some(tab_hwnd);
+        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return false;
         }
-        None
+        if IsWindowVisible(hwnd).as_bool() {
+            return true;
+        }
+        is_cabinet_window(hwnd) && is_shell_cloaked(hwnd)
+    }
+}
+
+/// 检测窗口是否仅被 Windows Shell（虚拟桌面）临时隐藏（DWM_CLOAKED_SHELL）
+fn is_shell_cloaked(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cloaked: u32 = 0;
+        let ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok();
+        ok && (cloaked & DWM_CLOAKED_SHELL) != 0
+    }
+}
+
+/// 校验路径是否为物理文件系统路径（本地盘符或 UNC 共享路径）
+fn is_physical_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.starts_with("\\\\")
+}
+
+/// 解析 IWebBrowser2 对应的真实物理文件夹路径：
+/// 1. 优先解析 `LocationURL()`（兼容 `file:///` 本地路径与 `file://host/share` UNC 路径）；
+/// 2. 当 `LocationURL()` 为空或非物理路径（如桌面/下载/文档/库/OneDrive 特殊入口）时，
+///    通过 `IShellBrowser -> QueryActiveShellView -> IFolderView -> IPersistFolder2::GetCurFolder`
+///    获取 Shell PIDL 并调用 `SHGetPathFromIDListEx` 反解真实文件系统路径。
+fn resolve_browser_path(
+    browser: &IWebBrowser2,
+    shell_browser: Option<&IShellBrowser>,
+) -> Option<String> {
+    unsafe {
+        if let Ok(url_bstr) = browser.LocationURL() {
+            let url = url_bstr.to_string();
+            if let Some(path) = parse_file_url(&url)
+                && is_physical_path(&path)
+            {
+                return Some(path);
+            }
+        }
+
+        if let Some(sb) = shell_browser
+            && let Some(path) = resolve_path_from_shell_browser(sb)
+            && is_physical_path(&path)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// 通过 IShellBrowser 的当前视图 PIDL 反解物理文件系统路径（失败自动释放 PIDL）
+fn resolve_path_from_shell_browser(sb: &IShellBrowser) -> Option<String> {
+    unsafe {
+        let view = sb.QueryActiveShellView().ok()?;
+        let folder_view: IFolderView = view.cast().ok()?;
+        let persist_folder: IPersistFolder2 = folder_view.GetFolder().ok()?;
+        let pidl = persist_folder.GetCurFolder().ok()?;
+        if pidl.is_null() {
+            return None;
+        }
+
+        let mut buf = [0u16; 1024];
+        let ok = SHGetPathFromIDListEx(pidl, &mut buf, GPFIDL_DEFAULT).as_bool();
+        CoTaskMemFree(Some(pidl as *const _));
+
+        if !ok {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len]))
     }
 }
 
@@ -209,23 +308,22 @@ pub fn get_active_explorer_folder_fast() -> Option<String> {
                         .unwrap_or_default();
 
                     if hwnd == top_explorer {
-                        let is_match = if let (Some(active_tab), Some(my_tab)) =
-                            (top_active_tab, get_browser_tab_hwnd(&browser))
-                        {
+                        let shell_browser = query_shell_browser(&browser);
+                        let is_match = if let (Some(active_tab), Some(my_tab)) = (
+                            top_active_tab,
+                            shell_browser.as_ref().and_then(get_shell_browser_hwnd),
+                        ) {
                             my_tab == active_tab
                         } else {
                             // 经典单窗口或无标签页模式，顶级窗口匹配即为目标
                             true
                         };
 
-                        if is_match && let Ok(url_bstr) = browser.LocationURL() {
-                            let url = url_bstr.to_string();
-                            if let Some(path) = parse_file_url(&url)
-                                && ((path.len() >= 2 && &path[1..2] == ":")
-                                    || path.starts_with("\\\\"))
-                            {
-                                return Some(path);
-                            }
+                        if is_match
+                            && let Some(path) =
+                                resolve_browser_path(&browser, shell_browser.as_ref())
+                        {
+                            return Some(path);
                         }
                     }
                 }
@@ -236,22 +334,29 @@ pub fn get_active_explorer_folder_fast() -> Option<String> {
     }
 }
 
-/// 解析 file:/// 形式的本地路径或网络共享路径
+/// 解析 file:/// 本地路径或 file://server/share 网络共享路径
 fn parse_file_url(url: &str) -> Option<String> {
-    if !url.starts_with("file:///") {
-        return None;
-    }
+    if let Some(raw) = url.strip_prefix("file:///") {
+        let decoded = url_decode(raw);
+        let path_str = decoded.replace('/', "\\");
 
-    let raw = &url[8..]; // 移除 "file:///"
-    let decoded = url_decode(raw);
-    let path_str = decoded.replace('/', "\\");
-
-    if path_str.len() >= 2 && &path_str[1..2] == ":" {
-        Some(path_str)
-    } else if path_str.starts_with('\\') {
-        Some(format!("\\{}", path_str))
+        if path_str.len() >= 2 && &path_str[1..2] == ":" {
+            Some(path_str)
+        } else if path_str.starts_with('\\') {
+            Some(format!("\\{}", path_str))
+        } else {
+            Some(path_str)
+        }
+    } else if let Some(raw) = url.strip_prefix("file://") {
+        let decoded = url_decode(raw);
+        let path_str = decoded.replace('/', "\\");
+        if path_str.is_empty() {
+            None
+        } else {
+            Some(format!("\\\\{}", path_str.trim_start_matches('\\')))
+        }
     } else {
-        Some(path_str)
+        None
     }
 }
 
@@ -275,4 +380,38 @@ fn url_decode(input: &str) -> String {
     }
 
     String::from_utf8_lossy(&bytes).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_file_url_handles_local_and_unc_paths() {
+        assert_eq!(
+            parse_file_url("file:///C:/Users/Test/My%20Docs"),
+            Some(r"C:\Users\Test\My Docs".to_string())
+        );
+        assert_eq!(
+            parse_file_url("file://wsl.localhost/Ubuntu/home/dev"),
+            Some(r"\\wsl.localhost\Ubuntu\home\dev".to_string())
+        );
+        assert_eq!(
+            parse_file_url("file://192.168.1.10/share/%E6%96%87%E6%A1%A3"),
+            Some(r"\\192.168.1.10\share\文档".to_string())
+        );
+        assert_eq!(parse_file_url(""), None);
+        assert_eq!(parse_file_url("https://example.com"), None);
+    }
+
+    #[test]
+    fn is_physical_path_validates_drive_and_unc() {
+        assert!(is_physical_path(r"C:\Users\Demo"));
+        assert!(is_physical_path(r"\\server\share\dir"));
+        assert!(!is_physical_path(
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+        ));
+        assert!(!is_physical_path("shell:Downloads"));
+        assert!(!is_physical_path(""));
+    }
 }

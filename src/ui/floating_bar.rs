@@ -32,6 +32,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+/// 悬浮吸附条最多展示的候选条目数（保持 8 条紧凑展示）
+const MAX_VISIBLE_CANDIDATES: usize = 8;
+
+/// 比较两组候选列表在“当前可见的前 8 条”范围内是否完全一致（用于无闪烁增量刷新）
+fn candidates_visible_eq(old: &[FolderCandidate], new: &[FolderCandidate]) -> bool {
+    let old_vis = &old[..old.len().min(MAX_VISIBLE_CANDIDATES)];
+    let new_vis = &new[..new.len().min(MAX_VISIBLE_CANDIDATES)];
+    if old_vis.len() != new_vis.len() {
+        return false;
+    }
+    old_vis.iter().zip(new_vis.iter()).all(|(a, b)| {
+        a.path == b.path && a.title == b.title && a.source == b.source && a.is_active == b.is_active
+    })
+}
+
 /// 读取悬浮吸附条实例的**非拥有**指针（存储在窗口私有存储 `GWLP_USERDATA`）。
 /// 实例内存始终由 `FloatingBar` 内的 `Box<FloatingBarState>` 拥有，窗口侧只借用；
 /// 因此窗口过程**绝不**在此 `Box::from_raw` 释放它（否则与 `FloatingBar` 的 drop 双重释放）。
@@ -287,11 +302,77 @@ impl FloatingBar {
         }
 
         // 单行紧凑高密度展示，最多展示 8 行
-        let visible_items = self.state.candidates.len().min(8) as i32;
+        self.reposition_for_dialog(dialog_hwnd, dialog_rect);
+    }
+
+    /// 悬浮条处于展示态时，增量更新候选列表。
+    /// 若前 8 条可见内容与当前完全一致则直接返回 `false`（零重绘、零闪烁）；
+    /// 否则尽量保留当前选中的路径，仅在条目数变化时调整窗口高度，并重绘返回 `true`。
+    pub fn update_candidates(
+        &mut self,
+        candidates: Vec<FolderCandidate>,
+        dialog_rect: RECT,
+    ) -> bool {
+        if !self.is_visible() {
+            return false;
+        }
+        if candidates.is_empty() {
+            self.hide();
+            return true;
+        }
+        if candidates_visible_eq(&self.state.candidates, &candidates) {
+            return false;
+        }
+
+        let prev_selected_path = self
+            .state
+            .candidates
+            .get(self.state.selected_index)
+            .map(|c| c.path.clone());
+        let old_visible = self.state.candidates.len().min(MAX_VISIBLE_CANDIDATES);
+        let new_visible = candidates.len().min(MAX_VISIBLE_CANDIDATES);
+
+        self.state.candidates = candidates;
+        if let Some(prev_path) = prev_selected_path
+            && let Some(idx) = self
+                .state
+                .candidates
+                .iter()
+                .take(new_visible)
+                .position(|c| c.path.eq_ignore_ascii_case(&prev_path))
+        {
+            self.state.selected_index = idx;
+        } else {
+            self.state.selected_index =
+                self.state.selected_index.min(new_visible.saturating_sub(1));
+        }
+
+        if let Some(hovered) = self.state.hovered_index
+            && hovered >= new_visible
+        {
+            self.state.hovered_index = None;
+        }
+
+        if new_visible != old_visible {
+            self.reposition_for_dialog(self.state.target_dialog_hwnd, dialog_rect);
+        } else {
+            unsafe {
+                let _ = InvalidateRect(Some(self.state.hwnd), None, false);
+                let _ = UpdateWindow(self.state.hwnd);
+            }
+        }
+        true
+    }
+
+    /// 按目标对话框所在显示器工作区重新计算悬浮条位置与高度，并展示/重绘
+    fn reposition_for_dialog(&mut self, dialog_hwnd: HWND, dialog_rect: RECT) {
+        let scale = self.state.dpi_scale;
+        let visible_items = self.state.candidates.len().min(MAX_VISIBLE_CANDIDATES) as i32;
         let total_height =
             self.state.header_height + visible_items * self.state.item_height + self.state.padding;
 
         // 3. 多显示器感知定位：精准获取对话框所在显示器的物理工作区 rcWork
+        let h_mon = unsafe { MonitorFromWindow(dialog_hwnd, MONITOR_DEFAULTTONEAREST) };
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -1137,5 +1218,35 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    fn make_candidate(path: &str, active: bool) -> FolderCandidate {
+        FolderCandidate {
+            path: path.to_string(),
+            title: path.to_string(),
+            source: "资源管理器".to_string(),
+            is_active: active,
+        }
+    }
+
+    #[test]
+    fn candidates_visible_eq_respects_eight_item_limit_and_changes() {
+        let a: Vec<FolderCandidate> = (0..10)
+            .map(|i| make_candidate(&format!(r"C:\Dir{i}"), i == 0))
+            .collect();
+        let mut b = a.clone();
+        // 第 9 条（索引 8）超出 8 条可见上限，变化不应触发重绘
+        b[8].path = r"C:\ChangedBeyondLimit".to_string();
+        assert!(candidates_visible_eq(&a, &b));
+
+        // 第 2 条路径变化，应触发重绘
+        b[1].path = r"C:\UpdatedPath".to_string();
+        assert!(!candidates_visible_eq(&a, &b));
+
+        // 活动态变化，应触发重绘
+        let mut c = a.clone();
+        c[0].is_active = false;
+        c[1].is_active = true;
+        assert!(!candidates_visible_eq(&a, &c));
     }
 }

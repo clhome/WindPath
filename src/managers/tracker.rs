@@ -93,17 +93,34 @@ impl WindowTracker {
     /// 资源管理器与第三方管理器候选全部来自后台 `scanner` 的最近一次快照
     /// （`scan_within(..., Duration::ZERO)` 会顺带请求下一轮后台扫描，但绝不等待）。
     pub fn get_all_candidates(&mut self, config: &AppConfig) -> Vec<FolderCandidate> {
+        let manager_candidates = super::scanner::scan_within(
+            config.enable_win11_tabs,
+            config.enable_dopus,
+            std::time::Duration::ZERO,
+        );
+        self.build_candidates_from_snapshot(config, manager_candidates)
+    }
+
+    /// 仅基于后台 `scanner` 已有快照组装候选列表，不再提交新一轮扫描请求。
+    /// 供后台扫描完成后的 UI 补刷使用，避免无意义地再次唤醒扫描线程。
+    pub fn get_cached_candidates(&mut self, config: &AppConfig) -> Vec<FolderCandidate> {
+        let manager_candidates =
+            super::scanner::cached_candidates(config.enable_win11_tabs, config.enable_dopus);
+        self.build_candidates_from_snapshot(config, manager_candidates)
+    }
+
+    fn build_candidates_from_snapshot(
+        &mut self,
+        config: &AppConfig,
+        manager_candidates: Vec<FolderCandidate>,
+    ) -> Vec<FolderCandidate> {
         let mut list = Vec::new();
         let mut seen = HashSet::new();
 
         // 1~4. 资源管理器（含 Win11 标签页）与 Directory Opus：一次性读取后台快照。
         //      缓存可能来自上一次扫描，因此当前配置已关闭的来源一律过滤掉。
         //      （审计报告 U-01：TC / XYplorer 已不在后台扫描范围内，候选不会出现这两个来源）
-        for candidate in super::scanner::scan_within(
-            config.enable_win11_tabs,
-            config.enable_dopus,
-            std::time::Duration::ZERO,
-        ) {
+        for candidate in manager_candidates {
             let enabled = match candidate.source.as_str() {
                 "资源管理器" => config.enable_win11_tabs,
                 "Directory Opus" => config.enable_dopus,

@@ -296,6 +296,22 @@ pub fn has_cached_result() -> bool {
         .unwrap_or(false)
 }
 
+/// 仅读取最近一次后台扫描的缓存快照，不触发新一轮扫描。
+/// 供 `WM_WINDPATH_CANDIDATES_REFRESH` 在扫描完成后直接消费，避免“刷新又触发扫描”的冗余循环。
+pub fn cached_candidates(enable_explorer: bool, enable_dopus: bool) -> Vec<FolderCandidate> {
+    if !(enable_explorer || enable_dopus) {
+        return Vec::new();
+    }
+    SCANNER
+        .get()
+        .and_then(|scanner| {
+            lock(&scanner.result)
+                .as_ref()
+                .map(|(_, candidates)| candidates.clone())
+        })
+        .unwrap_or_default()
+}
+
 /// 请求一次后台扫描，并在 `budget` 内等待**本轮**结果。
 ///
 /// 超预算则退回上一次成功结果（可能为空列表）——这正是“绝不阻塞调用线程”的保证。
